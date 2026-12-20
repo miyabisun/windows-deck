@@ -12,11 +12,29 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Get-ReportedVersion {
     param([Parameter(Mandatory = $true)][string]$ExePath)
-    $text = (& $ExePath --version | Out-String).Trim()
-    if ($text -notmatch '^windows-deck \d+\.\d+\.\d+$') {
-        throw "Unexpected --version output from ${ExePath}: '$text'"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = '--version'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        if (-not $proc.WaitForExit(15000)) {
+            $proc.Kill()
+            throw "--version timed out for $ExePath"
+        }
+        $text = $stdout.Trim()
+        if ($proc.ExitCode -ne 0 -or $text -notmatch '^windows-deck \d+\.\d+\.\d+$') {
+            throw "Unexpected --version output from ${ExePath}: '$text' (exit $($proc.ExitCode))"
+        }
+        return $text
     }
-    return $text
+    finally {
+        $proc.Dispose()
+    }
 }
 
 function Start-DetachedResident {
@@ -107,10 +125,15 @@ try {
     $oldExe = "$destExe.old"
 
     Copy-Item -LiteralPath $SourceExe -Destination $stagedExe -Force
-    $stagedVersion = Get-ReportedVersion -ExePath $stagedExe
-    if ($stagedVersion -ne $sourceVersion) {
+    try {
+        $stagedVersion = Get-ReportedVersion -ExePath $stagedExe
+        if ($stagedVersion -ne $sourceVersion) {
+            throw "Staged version mismatch: got '$stagedVersion', expected '$sourceVersion'"
+        }
+    }
+    catch {
         Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
-        throw "Staged version mismatch: got '$stagedVersion', expected '$sourceVersion'"
+        throw
     }
 
     Stop-RunningPanels
