@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT"
 description = "Stream Deck style touch panel for windows-link buttons"
-repository = "https://git.sis.jp/miyabisun/windows-deck"
+repository = "https://github.com/miyabisun/windows-deck"
 
 [lib]
 name = "windows_deck"

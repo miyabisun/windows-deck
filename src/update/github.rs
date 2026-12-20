@@ -83,6 +83,6 @@ mod tests {
         assert!(is_loopback("http://[::1]/x"));
         assert!(!is_loopback("http://192.168.1.100/latest"));
         assert!(!is_loopback("http://127.0.0.1.example.com/latest"));
-        assert!(!is_loopback("https://git.sis.jp/x/y/releases/latest"));
+        assert!(!is_loopback("https://github.com/x/y/releases/latest"));
     }
 }

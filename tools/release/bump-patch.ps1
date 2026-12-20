@@ -97,7 +97,7 @@ try {
 
     $sha = (& git rev-parse --short HEAD).Trim()
     Write-Host "Bumped windows-deck $oldVersion -> $newVersion (commit $sha, tag $tag)"
-    Write-Host "Next: git push origin main $tag"
+    Write-Host "Next: git push origin main $tag  # triggers GitHub Actions Release workflow"
 }
 finally {
     Pop-Location
