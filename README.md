@@ -161,7 +161,7 @@ Download `windows-deck-x86_64-pc-windows-msvc.exe` from the
 $dir = "$env:LOCALAPPDATA\Programs\windows-deck"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest -OutFile "$dir\windows-deck.exe" `
-  https://git.sis.jp/miyabisun/windows-deck/releases/latest/download/windows-deck-x86_64-pc-windows-msvc.exe
+  https://git.sis.jp/miyabisun/windows-deck/releases/download/latest/windows-deck-x86_64-pc-windows-msvc.exe
 ```
 
 Only a copy in that folder [updates itself](#updates). Each release also has a `.sha256`
