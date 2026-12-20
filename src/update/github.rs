@@ -33,12 +33,17 @@ fn is_loopback(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Where `url` sends to: the `Location` of its redirect (`agent` follows none).
-pub fn fetch_location(agent: &Agent, url: &str) -> Result<String, String> {
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|err| format!("GET {url}: {err}"))?;
+/// Where `url` sends to: the `Location` of its redirect (`agent` follows none),
+/// or `None` when the feed responds with HTTP 404 (no release is published yet).
+pub fn fetch_location(agent: &Agent, url: &str) -> Result<Option<String>, String> {
+    let response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(err) => return Err(format!("GET {url}: {err}")),
+    };
+    if response.status().as_u16() == 404 {
+        return Ok(None);
+    }
     if !response.status().is_redirection() {
         return Err(format!(
             "GET {url}: {} instead of a redirect",
@@ -49,7 +54,7 @@ pub fn fetch_location(agent: &Agent, url: &str) -> Result<String, String> {
         .headers()
         .get("location")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+        .map(|value| Some(value.to_owned()))
         .ok_or_else(|| format!("GET {url}: a redirect without a location"))
 }
 
@@ -78,6 +83,6 @@ mod tests {
         assert!(is_loopback("http://[::1]/x"));
         assert!(!is_loopback("http://192.168.1.100/latest"));
         assert!(!is_loopback("http://127.0.0.1.example.com/latest"));
-        assert!(!is_loopback("https://github.com/x/y/releases/latest"));
+        assert!(!is_loopback("https://git.sis.jp/x/y/releases/latest"));
     }
 }

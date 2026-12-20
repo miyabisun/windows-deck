@@ -2,7 +2,7 @@
 
 A Stream Deck style touch panel for Windows. It fills a monitor (meant for a small touch
 monitor in front of the mouse) with large buttons and presses them on
-[windows-link](https://github.com/miyabisun/windows-link), the resident server that does
+[windows-link](https://git.sis.jp/miyabisun/windows-link), the resident server that does
 the actual work: switching the audio output, toggling an application's volume and so on.
 The panel is drawn with [GPUI](https://www.gpui.rs/), the UI framework of the Zed editor.
 It runs as one process, without a browser engine.
@@ -153,7 +153,7 @@ why.
 ## Install
 
 Download `windows-deck-x86_64-pc-windows-msvc.exe` from the
-[latest release](https://github.com/miyabisun/windows-deck/releases/latest) and save it as
+[latest release](https://git.sis.jp/miyabisun/windows-deck/releases/latest) and save it as
 `%LOCALAPPDATA%\Programs\windows-deck\windows-deck.exe`, then register it to
 [start at logon](#start-at-logon). From PowerShell:
 
@@ -161,7 +161,7 @@ Download `windows-deck-x86_64-pc-windows-msvc.exe` from the
 $dir = "$env:LOCALAPPDATA\Programs\windows-deck"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest -OutFile "$dir\windows-deck.exe" `
-  https://github.com/miyabisun/windows-deck/releases/latest/download/windows-deck-x86_64-pc-windows-msvc.exe
+  https://git.sis.jp/miyabisun/windows-deck/releases/latest/download/windows-deck-x86_64-pc-windows-msvc.exe
 ```
 
 Only a copy in that folder [updates itself](#updates). Each release also has a `.sha256`
@@ -221,7 +221,7 @@ The panel has no title bar; close it with Alt+F4 or `Stop-Process -Name windows-
 
 ## Updates
 
-The installed panel checks the latest GitHub release when it starts and every hour. When
+The installed panel checks the latest Forgejo release when it starts and every hour. When
 the release is newer than itself it updates without asking, the same way windows-link
 does:
 
@@ -234,26 +234,34 @@ does:
 4. starts the new exe and exits. The new panel waits for the old one to close, and
    deletes `windows-deck.exe.old` once its window is shown.
 
-There is no signing key: the download is trusted through GitHub, HTTPS and the SHA-256
-published with the release, so a fork can publish its own releases the same way. Any
-failure leaves the running version as it is and is logged; the next check tries again.
-Debug builds and copies run from anywhere other than
+There is no signing key: the download is trusted through Forgejo (`git.sis.jp`), HTTPS and
+the SHA-256 published with the release, so a fork can publish its own releases the same way.
+When no release is published yet (`/releases/latest` returns HTTP 404), the check completes
+quietly without logging an error. Any other failure leaves the running version as it is and
+is logged; the next check tries again. Debug builds and copies run from anywhere other than
 `%LOCALAPPDATA%\Programs\windows-deck` never update. Nothing needs administrator rights.
 
 To check right away instead of waiting for the hour, run
 `%LOCALAPPDATA%\Programs\windows-deck\windows-deck.exe --check-update` while the panel is
 running; the running panel does the check (see the log for the result).
 The latest release's tag is read from where
-`https://github.com/miyabisun/windows-deck/releases/latest` redirects to, not from GitHub's
-API, whose 60 calls an hour without a token every machine at home shares.
+`https://git.sis.jp/miyabisun/windows-deck/releases/latest` redirects to, without calling
+an authenticated API.
 `WINDOWS_DECK_UPDATE_URL` points the panel at another repository laid out the same way
 (`/releases/latest` redirecting to `/releases/tag/vX.Y.Z`, the files under
 `/releases/download/vX.Y.Z/`; plain HTTP only for `127.0.0.1`, `localhost` and `[::1]`, for
 testing).
 
-Releases are built by GitHub Actions when a `vX.Y.Z` tag is pushed
-(`.github/workflows/release.yml`); the tag must match the version in `Cargo.toml`. The
-workflow uses only the token GitHub provides.
+Releases are bumped, published to Forgejo Releases and deployed locally with the PowerShell
+scripts under `tools/release/`:
+
+- `tools/release/bump-patch.ps1`: bumps the patch version in `Cargo.toml` / `Cargo.lock` and
+  creates the `release: vX.Y.Z` commit and `vX.Y.Z` tag.
+- `tools/release/publish-release.ps1`: runs `cargo build --release --locked`, generates the
+  release exe and `.sha256` file, and publishes them idempotently to Forgejo Releases
+  (`https://git.sis.jp/miyabisun/windows-deck/releases`).
+- `tools/release/deploy-local.ps1`: safely replaces
+  `%LOCALAPPDATA%\Programs\windows-deck\windows-deck.exe` and restarts the resident panel.
 
 ## Development
 
@@ -269,8 +277,8 @@ screens in GPUI's test context. A stand-in for windows-link (`src/link/mock.rs`)
 them, so they need no windows-link, Steam or audio devices. There is no CI
 that tests: the `pre-push` hook in `.githooks` runs the checks before `main` or a release
 tag is pushed, and refuses the push when anything fails (or when the commit being pushed is
-not the clean working tree). Other branches are pushed without it. GitHub Actions only
-builds releases.
+not the clean working tree). Other branches are pushed without it. Releases are built and
+published locally with `tools/release/`.
 
 The design rules are in [DESIGN.md](DESIGN.md).
 

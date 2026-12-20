@@ -1,4 +1,4 @@
-//! Automatic updates from GitHub Releases, the same way windows-link does it: on startup
+//! Automatic updates from Forgejo Releases, the same way windows-link does it: on startup
 //! and every hour the panel looks at the latest release, and when it is newer, downloads
 //! it, checks its SHA-256 and the version it reports, swaps it in place of the running
 //! exe and restarts without asking. No signing key is involved, so anyone (a fork too)
@@ -21,6 +21,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
+use url::Url;
 
 /// Release asset for this build, and the `sha256sum`-style file next to it.
 pub const ASSET: &str = "windows-deck-x86_64-pc-windows-msvc.exe";
@@ -28,10 +29,9 @@ pub const CHECKSUM_ASSET: &str = "windows-deck-x86_64-pc-windows-msvc.exe.sha256
 
 /// The public repository's web address; `WINDOWS_DECK_UPDATE_URL` overrides it. Its
 /// `/releases/latest` sends to the latest release (`/releases/tag/<tag>`), whose files lie
-/// at `/releases/download/<tag>/<name>`. GitHub's API is not used: without a token it
-/// allows a home 60 calls an hour, shared by every machine there, and once they were
-/// spent the checks failed (2026-10-26).
-pub const DEFAULT_FEED: &str = "https://github.com/miyabisun/windows-deck";
+/// at `/releases/download/<tag>/<name>`. Unauthenticated redirect checks avoid API rate limits
+/// and require no token.
+pub const DEFAULT_FEED: &str = "https://git.sis.jp/miyabisun/windows-deck";
 
 pub const CHECK_INTERVAL: Duration = Duration::from_hours(1);
 
@@ -79,11 +79,29 @@ pub struct Release {
 /// The release `/releases/latest` of the repository at `feed` sent to (`location`,
 /// `.../releases/tag/<tag>`), with where its exe and checksum file are.
 pub fn release_from_location(feed: &str, location: &str) -> Result<Release, String> {
-    let (_, tag) = location
-        .rsplit_once("/releases/tag/")
-        .ok_or("no release is published")?;
+    let trimmed_feed = feed.trim_end_matches('/');
+    let feed_url =
+        Url::parse(trimmed_feed).map_err(|err| format!("invalid feed URL {feed}: {err}"))?;
+    let latest_url = Url::parse(&format!("{trimmed_feed}/releases/latest"))
+        .map_err(|err| format!("invalid feed URL {feed}: {err}"))?;
+    let resolved = latest_url
+        .join(location)
+        .map_err(|err| format!("invalid redirect location {location}: {err}"))?;
+    if resolved.origin() != feed_url.origin() {
+        return Err(format!("redirect location {location} leaves feed origin"));
+    }
+    let feed_path = feed_url.path().trim_end_matches('/');
+    let tag_prefix = format!("{feed_path}/releases/tag/");
+    let Some(tag) = resolved.path().strip_prefix(&tag_prefix) else {
+        if resolved.path().trim_end_matches('/') == format!("{feed_path}/releases") {
+            return Err("no release is published".into());
+        }
+        return Err(format!(
+            "redirect location {location} does not match feed {feed}"
+        ));
+    };
     let version = Version::from_tag(tag).ok_or_else(|| format!("unexpected release tag {tag}"))?;
-    let files = format!("{}/releases/download/{tag}", feed.trim_end_matches('/'));
+    let files = format!("{trimmed_feed}/releases/download/{tag}");
     Ok(Release {
         version,
         exe_url: format!("{files}/{ASSET}"),
@@ -155,6 +173,8 @@ pub enum Outcome {
     UpToDate {
         latest: Version,
     },
+    /// No release is published on the feed yet.
+    NoRelease,
     /// The new exe is in place; call [`Updater::restart`].
     Restarting {
         latest: Version,
@@ -215,7 +235,10 @@ impl Updater {
         };
         let latest = format!("{}/releases/latest", self.feed.trim_end_matches('/'));
         let page = github::agent(&self.feed, self.current, 0);
-        let release = release_from_location(&self.feed, &github::fetch_location(&page, &latest)?)?;
+        let Some(location) = github::fetch_location(&page, &latest)? else {
+            return Ok(Outcome::NoRelease);
+        };
+        let release = release_from_location(&self.feed, &location)?;
         let agent = github::agent(&self.feed, self.current, 10);
         if release.version.cmp(&self.current) != Ordering::Greater {
             return Ok(Outcome::UpToDate {
@@ -247,6 +270,9 @@ impl Updater {
             }
             Ok(Outcome::UpToDate { latest }) => {
                 info!(current = %self.current, %latest, "up to date");
+            }
+            Ok(Outcome::NoRelease) => {
+                info!(current = %self.current, "no release is published");
             }
             Ok(Outcome::Skipped { reason }) => info!(%reason, "update check skipped"),
             Err(err) => warn!(%err, "update check failed; will try again"),
@@ -325,7 +351,12 @@ mod tests {
         assert_eq!(Version(1, 20, 3).to_string(), "1.20.3");
     }
 
-    const FEED: &str = "https://github.com/miyabisun/windows-deck";
+    const FEED: &str = "https://git.sis.jp/miyabisun/windows-deck";
+
+    #[test]
+    fn default_feed_points_to_forgejo() {
+        assert_eq!(super::DEFAULT_FEED, FEED);
+    }
 
     #[test]
     fn the_latest_release_is_where_its_page_sends_to() {
@@ -334,13 +365,55 @@ mod tests {
         let files = format!("{FEED}/releases/download/v0.2.0");
         assert_eq!(picked.exe_url, format!("{files}/{ASSET}"));
         assert_eq!(picked.checksum_url, format!("{files}/{CHECKSUM_ASSET}"));
-        // A test server on this machine may send a path alone.
+
+        // Forgejo sends a root-relative Location path on 303 See Other.
+        let relative =
+            release_from_location(FEED, "/miyabisun/windows-deck/releases/tag/v0.2.7").unwrap();
+        assert_eq!(relative.version, Version(0, 2, 7));
+        assert_eq!(
+            relative.exe_url,
+            format!("{FEED}/releases/download/v0.2.7/{ASSET}")
+        );
+        assert_eq!(
+            relative.checksum_url,
+            format!("{FEED}/releases/download/v0.2.7/{CHECKSUM_ASSET}")
+        );
+
+        // A trailing slash on the feed is accepted too.
+        let with_slash = release_from_location(
+            &format!("{FEED}/"),
+            "/miyabisun/windows-deck/releases/tag/v0.2.7",
+        )
+        .unwrap();
+        assert_eq!(with_slash, relative);
+
+        // A test server on this machine may serve from the root path.
         let local =
             release_from_location("http://127.0.0.1:4799/", "/releases/tag/v0.3.1").unwrap();
         assert_eq!(
             local.exe_url,
             format!("http://127.0.0.1:4799/releases/download/v0.3.1/{ASSET}")
         );
+    }
+
+    #[test]
+    fn locations_for_another_repo_or_host_are_rejected() {
+        for bad in [
+            "/other/windows-deck/releases/tag/v0.2.7",
+            "/miyabisun/other-repo/releases/tag/v0.2.7",
+            "/miyabisun/windows-deck-evil/releases/tag/v0.2.7",
+            "/releases/tag/v0.2.7",
+            "/miyabisun/windows-deck/../other/releases/tag/v0.2.7",
+            "https://git.sis.jp/other/windows-deck/releases/tag/v0.2.7",
+            "https://evil.example/miyabisun/windows-deck/releases/tag/v0.2.7",
+            "http://git.sis.jp/miyabisun/windows-deck/releases/tag/v0.2.7",
+            "//evil.example/miyabisun/windows-deck/releases/tag/v0.2.7",
+        ] {
+            assert!(
+                release_from_location(FEED, bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -355,6 +428,70 @@ mod tests {
                 "{odd}"
             );
         }
+    }
+
+    fn serve_once(response: &'static str) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn check_treats_404_on_latest_as_no_release_without_error() {
+        let (addr, server) =
+            serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let updater = super::Updater {
+            current: Version(0, 2, 7),
+            feed: format!("http://{addr}/miyabisun/windows-deck"),
+            exe: Ok(std::path::PathBuf::from("windows-deck.exe")),
+            busy: std::sync::Mutex::new(()),
+        };
+        assert_eq!(updater.check(), Ok(super::Outcome::NoRelease));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn check_accepts_forgejo_303_relative_location() {
+        let (addr, server) = serve_once(
+            "HTTP/1.1 303 See Other\r\nLocation: /miyabisun/windows-deck/releases/tag/v0.2.7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let updater = super::Updater {
+            current: Version(0, 2, 7),
+            feed: format!("http://{addr}/miyabisun/windows-deck"),
+            exe: Ok(std::path::PathBuf::from("windows-deck.exe")),
+            busy: std::sync::Mutex::new(()),
+        };
+        assert_eq!(
+            updater.check(),
+            Ok(super::Outcome::UpToDate {
+                latest: Version(0, 2, 7)
+            })
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn check_still_reports_server_errors() {
+        let (addr, server) = serve_once(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let updater = super::Updater {
+            current: Version(0, 2, 7),
+            feed: format!("http://{addr}/miyabisun/windows-deck"),
+            exe: Ok(std::path::PathBuf::from("windows-deck.exe")),
+            busy: std::sync::Mutex::new(()),
+        };
+        assert!(updater.check().is_err());
+        server.join().unwrap();
     }
 
     #[test]
