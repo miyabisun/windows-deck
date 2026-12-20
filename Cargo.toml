@@ -7,13 +7,6 @@ license = "MIT"
 description = "Stream Deck style touch panel for windows-link buttons"
 repository = "https://github.com/miyabisun/windows-deck"
 
-[lib]
-name = "windows_deck"
-
-[[bin]]
-name = "windows-deck"
-path = "src/main.rs"
-
 [dependencies]
 # GPUI is published as weekly snapshots of Zed (gpui-pre); any snapshot may change its API, so the
 # version is pinned exactly and raised on purpose.
@@ -70,7 +63,5 @@ undocumented_unsafe_blocks = "warn"
 missing_assert_message = "warn"
 
 [profile.release]
-opt-level = 3
-lto = false
 strip = true
 codegen-units = 16
