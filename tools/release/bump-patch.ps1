@@ -15,19 +15,43 @@ try {
 
     $cargoTomlPath = Join-Path $repoRoot 'Cargo.toml'
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $content = [System.IO.File]::ReadAllText($cargoTomlPath, $utf8NoBom)
+    $rawContent = [System.IO.File]::ReadAllText($cargoTomlPath, $utf8NoBom)
+    $eol = if ($rawContent.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $hasTrailingNewline = $rawContent.EndsWith("`n")
 
-    $pattern = '(?ms)(\A.*?\[package\]\r?\n(?:(?!^\[).*\r?\n)*?version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")'
-    $match = [System.Text.RegularExpressions.Regex]::Match($content, $pattern)
-    if (-not $match.Success) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in ($rawContent -split "\r?\n")) {
+        $lines.Add($entry)
+    }
+    if ($hasTrailingNewline -and $lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
+        $lines.RemoveAt($lines.Count - 1)
+    }
+
+    $inPackage = $false
+    $found = $false
+    $oldVersion = ''
+    $newVersion = ''
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+            $inPackage = ($Matches[1].Trim() -eq 'package')
+            continue
+        }
+        if ($inPackage -and $line -match '^(\s*version\s*=\s*")(\d+)\.(\d+)\.(\d+)(".*)$') {
+            $major = [int]$Matches[2]
+            $minor = [int]$Matches[3]
+            $patch = [int]$Matches[4]
+            $oldVersion = "$major.$minor.$patch"
+            $newVersion = "$major.$minor.$($patch + 1)"
+            $lines[$i] = "$($Matches[1])$newVersion$($Matches[5])"
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) {
         throw "Could not locate [package] version in $cargoTomlPath"
     }
 
-    $major = [int]$match.Groups[2].Value
-    $minor = [int]$match.Groups[3].Value
-    $patch = [int]$match.Groups[4].Value
-    $oldVersion = "$major.$minor.$patch"
-    $newVersion = "$major.$minor.$($patch + 1)"
     $tag = "v$newVersion"
 
     & git rev-parse --verify --quiet "refs/tags/$tag" | Out-Null
@@ -35,12 +59,10 @@ try {
         throw "Tag $tag already exists."
     }
 
-    $updated = [System.Text.RegularExpressions.Regex]::Replace(
-        $content,
-        $pattern,
-        ('${1}' + $newVersion + '${5}'),
-        1
-    )
+    $updated = ($lines -join $eol)
+    if ($hasTrailingNewline) {
+        $updated += $eol
+    }
     [System.IO.File]::WriteAllText($cargoTomlPath, $updated, $utf8NoBom)
 
     & cargo update --workspace --offline
