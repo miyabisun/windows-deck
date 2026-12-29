@@ -22,9 +22,9 @@ use super::{
 use crate::{
     link::{Link, Started, item_key},
     model::{
-        display::{Glyph, round_summary},
-        library::labels_locked_reason,
-        protocol::{Library, LicenseKey, Programs, Round},
+        display::{Glyph, round_sign_in_shop, round_summary, sign_in_shop_from_purchases},
+        library::{labels_locked_reason, shop_name},
+        protocol::{Library, LicenseKey, Programs, Round, State},
     },
 };
 
@@ -990,6 +990,9 @@ pub struct RoundDialog {
     label: String,
     round: Option<Round>,
     failure: Option<String>,
+    signing_in: bool,
+    sign_in_failure: Option<String>,
+    just_signed_in: bool,
     focus: FocusHandle,
     _poll: Task<()>,
     _link: Subscription,
@@ -1012,13 +1015,7 @@ impl RoundDialog {
                 let read = read.await;
                 if this
                     .update(cx, |this, cx| {
-                        match read {
-                            Ok(round) => {
-                                this.round = Some(round);
-                                this.failure = None;
-                            }
-                            Err(failure) => this.failure = Some(failure),
-                        }
+                        this.apply_round(read);
                         cx.notify();
                     })
                     .is_err()
@@ -1035,10 +1032,66 @@ impl RoundDialog {
             label,
             round: None,
             failure: None,
+            signing_in: false,
+            sign_in_failure: None,
+            just_signed_in: false,
             focus: cx.focus_handle(),
             _poll: poll,
             _link: observed,
         }
+    }
+
+    fn apply_round(&mut self, read: Result<Round, String>) {
+        match read {
+            Ok(round) => {
+                if round.doing.is_some()
+                    || round
+                        .purchases
+                        .as_deref()
+                        .and_then(sign_in_shop_from_purchases)
+                        .is_none()
+                {
+                    self.just_signed_in = false;
+                }
+                self.round = Some(round);
+                self.failure = None;
+            }
+            Err(failure) => self.failure = Some(failure),
+        }
+    }
+
+    fn sign_in(&mut self, shop: &str, cx: &mut Context<Self>) {
+        if self.signing_in {
+            return;
+        }
+        self.signing_in = true;
+        self.sign_in_failure = None;
+        cx.notify();
+        let done = self.link.update(cx, |l, cx| l.sign_in(shop, cx));
+        cx.spawn(async move |this, cx| {
+            let failed = done.await;
+            let _ = this.update(cx, |this, cx| {
+                this.signing_in = false;
+                if let Some(failed) = failed {
+                    this.sign_in_failure = Some(failed);
+                } else {
+                    this.just_signed_in = true;
+                    this.sign_in_failure = None;
+                    let id = this.button.clone();
+                    let read = this.link.update(cx, |l, cx| l.library_round(&id, cx));
+                    cx.spawn(async move |this, cx| {
+                        let read = read.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_round(read);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -1048,18 +1101,32 @@ impl Render for RoundDialog {
         let theme = Theme::get(cx);
         let close = closer(cx);
         let link = self.link.read(cx);
+        let library_state =
+            link.buttons
+                .iter()
+                .find(|b| b.id == self.button)
+                .and_then(|b| match &b.state {
+                    State::Library(l) => Some(l.clone()),
+                    _ => None,
+                });
         // A library of works on the web downloads nothing, and its round says so.
-        let web = link.buttons.iter().any(|b| {
-            b.id == self.button
-                && matches!(&b.state, crate::model::protocol::State::Library(l) if l.web)
-        });
+        let web = library_state.as_ref().is_some_and(|l| l.web);
+        let sign_in = round_sign_in_shop(
+            library_state.as_ref().and_then(|l| l.sign_in.as_deref()),
+            self.round.as_ref(),
+            self.just_signed_in,
+        );
         let summary = self
             .round
             .as_ref()
             .map(|round| round_summary(round, web, &chrono::Local));
         let pending = link.pending.contains(&self.button);
         let button_failure = link.failures.get(&self.button).cloned();
-        let busy = summary.as_ref().is_some_and(|s| s.busy) || pending || !link.connected();
+        let signing_in =
+            self.signing_in || sign_in.as_deref().is_some_and(|s| link.is_signing_in(s));
+        let disconnected = !link.connected();
+        let busy = summary.as_ref().is_some_and(|s| s.busy) || pending || disconnected;
+        let has_summary_failure = summary.as_ref().is_some_and(|s| s.failure.is_some());
         let body =
             if let Some(f) = self.failure.clone() {
                 failure(f, &theme).into_any_element()
@@ -1115,6 +1182,67 @@ impl Render for RoundDialog {
             } else {
                 loading("読み込んでいます…", &theme).into_any_element()
             };
+        let footer = if let Some(shop) = sign_in {
+            let label = format!("{} にログイン", shop_name(&shop));
+            let sign_in_busy = signing_in || disconnected;
+            let status = if let Some(f) = self.sign_in_failure.clone() {
+                failure(f, &theme).into_any_element()
+            } else if has_summary_failure {
+                note(
+                    "ログイン画面はメインモニターに開きます。ログインすると更新が始まります。",
+                    &theme,
+                )
+                .into_any_element()
+            } else {
+                failure(
+                    format!(
+                        "{} にログインしていません（ログイン画面はメインモニターに開きます）。",
+                        shop_name(&shop)
+                    ),
+                    &theme,
+                )
+                .into_any_element()
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(SP_3)
+                .child(div().flex_1().min_w_0().child(status))
+                .child(
+                    outlined_button("sign-in-button", label, theme.accent, &theme)
+                        .debug_selector(|| "sign-in".into())
+                        .when(signing_in, |b| b.child(spinner(theme.accent)))
+                        .when(sign_in_busy, |b| b.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !sign_in_busy {
+                                this.sign_in(&shop, cx);
+                            }
+                        })),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(SP_3)
+                .when_some(button_failure, |a, f| {
+                    a.child(div().flex_1().min_w_0().child(failure(f, &theme)))
+                })
+                .child(
+                    outlined_button("now", "今すぐ更新", theme.accent, &theme)
+                        .when(pending, |b| b.child(spinner(theme.accent)))
+                        .when(busy, |b| b.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !busy {
+                                let button = this.button.clone();
+                                this.link
+                                    .update(cx, |l, cx| l.update_library(&button, cx))
+                                    .detach();
+                            }
+                        })),
+                )
+        };
         let panel = div()
             .id("round")
             .track_focus(&self.focus)
@@ -1133,29 +1261,7 @@ impl Render for RoundDialog {
                 close.clone(),
             ))
             .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(SP_3)
-                    .when_some(button_failure, |a, f| {
-                        a.child(div().flex_1().child(failure(f, &theme)))
-                    })
-                    .child(
-                        outlined_button("now", "今すぐ更新", theme.accent, &theme)
-                            .when(pending, |b| b.child(spinner(theme.accent)))
-                            .when(busy, |b| b.opacity(0.5))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !busy {
-                                    let button = this.button.clone();
-                                    this.link
-                                        .update(cx, |l, cx| l.update_library(&button, cx))
-                                        .detach();
-                                }
-                            })),
-                    ),
-            );
+            .child(footer);
         modal("round-layer", "更新の状況", &theme, close, panel)
     }
 }

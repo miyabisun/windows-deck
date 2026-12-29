@@ -285,6 +285,13 @@ pub fn update_result(body: Option<&Value>) -> String {
     }
 }
 
+/// The shop display name in a purchases failure that asks the user to sign in again through
+/// the panel (`DLsite`, `FANZA`).
+fn purchases_sign_in_shop(reason: &str) -> Option<&str> {
+    let (shop, _) = reason.split_once(" needs signing in again through the panel")?;
+    (!shop.is_empty() && !shop.contains(char::is_whitespace)).then_some(shop)
+}
+
 /// Why a shop's round could not read the purchases, in words the user can act on.
 fn purchases_reason(reason: &str) -> String {
     if reason.contains("no DLsite account") {
@@ -299,13 +306,38 @@ fn purchases_reason(reason: &str) -> String {
             return format!("DLsite のログイン画面が HTTP {code} を返しました");
         }
     }
-    if let Some((shop, _)) = reason.split_once(" needs signing in again through the panel")
-        && !shop.is_empty()
-        && !shop.contains(char::is_whitespace)
-    {
-        return format!("{shop} へのログインが必要です。ライブラリを開いてログインしてください");
+    if let Some(shop) = purchases_sign_in_shop(reason) {
+        return format!("{shop} へのログインが必要です");
     }
     reason.to_owned()
+}
+
+/// The shop ID (`dlsite`, `fanza`) named in a purchases failure that asks the user to sign in
+/// again through the panel.
+pub fn sign_in_shop_from_purchases(reason: &str) -> Option<String> {
+    purchases_sign_in_shop(reason).map(str::to_ascii_lowercase)
+}
+
+/// Which shop a round dialog needs the user to sign in to before updating, if any.
+pub fn round_sign_in_shop(
+    button_sign_in: Option<&str>,
+    round: Option<&Round>,
+    just_signed_in: bool,
+) -> Option<String> {
+    if let Some(shop) = button_sign_in {
+        return Some(shop.to_owned());
+    }
+    if just_signed_in {
+        return None;
+    }
+    let round = round?;
+    if round.doing.is_some() {
+        return None;
+    }
+    round
+        .purchases
+        .as_deref()
+        .and_then(sign_in_shop_from_purchases)
 }
 
 /// What a shop's round is doing, or how the last one ended, and why it could not read the
@@ -392,7 +424,7 @@ pub fn local<Tz: TimeZone>(seconds: i64, zone: &Tz) -> Option<DateTime<Tz>> {
 /// The reason shown on a library button after it could not be updated.
 pub fn update_failure(status: Status, body: Option<&ErrorBody>) -> String {
     match body.and_then(|b| b.error.as_deref()) {
-        Some("sign_in") => "ログインが必要です（ライブラリを開いてログインしてください）".into(),
+        Some("sign_in") => "ログインが必要です（ログインしてからもう一度更新してください）".into(),
         Some("update_unavailable") => {
             let message = body.map(ErrorBody::message).unwrap_or_default();
             steam_down(message, "ライブラリを更新できません")
@@ -868,7 +900,7 @@ mod tests {
     fn explains_why_a_library_could_not_be_updated() {
         assert_eq!(
             update_failure(Some(409), Some(&body("sign_in", Some("x")))),
-            "ログインが必要です（ライブラリを開いてログインしてください）"
+            "ログインが必要です（ログインしてからもう一度更新してください）"
         );
         assert_eq!(
             update_failure(
@@ -1074,11 +1106,11 @@ mod tests {
         );
         assert_eq!(
             failure("FANZA needs signing in again through the panel"),
-            "購入一覧を読めませんでした（FANZA へのログインが必要です。ライブラリを開いてログインしてください）。新しいゲームと更新は探せていません"
+            "購入一覧を読めませんでした（FANZA へのログインが必要です）。新しいゲームと更新は探せていません"
         );
         assert_eq!(
             failure("DLsite needs signing in again through the panel"),
-            "購入一覧を読めませんでした（DLsite へのログインが必要です。ライブラリを開いてログインしてください）。新しいゲームと更新は探せていません"
+            "購入一覧を読めませんでした（DLsite へのログインが必要です）。新しいゲームと更新は探せていません"
         );
         // A games folder that cannot be read keeps the round from downloading.
         let unreadable = ended(Round {
@@ -1114,6 +1146,55 @@ mod tests {
                 text: "10/28 01:35 に終わりました".into(),
                 failure: Some(r"ゲームのフォルダを読めないため、ダウンロードしませんでした（D:\DLsiteNest\Game\maker: 存在しないデバイスを指定しました。 (os error 433)）".into()),
             }
+        );
+    }
+
+    #[test]
+    fn identifies_when_a_round_needs_signing_in() {
+        let sign_in_round = Round {
+            finished: Some(AT),
+            purchases: Some("DLsite needs signing in again through the panel".into()),
+            ..Round::default()
+        };
+        assert_eq!(
+            round_sign_in_shop(Some("dlsite"), None, false).as_deref(),
+            Some("dlsite"),
+            "button state names the shop"
+        );
+        assert_eq!(
+            round_sign_in_shop(None, Some(&sign_in_round), false).as_deref(),
+            Some("dlsite"),
+            "falls back to a finished round's purchases error"
+        );
+        assert_eq!(
+            round_sign_in_shop(None, Some(&sign_in_round), true),
+            None,
+            "ignores stale purchases error right after signing in"
+        );
+        let running = Round {
+            doing: Some("purchases".into()),
+            ..sign_in_round.clone()
+        };
+        assert_eq!(
+            round_sign_in_shop(None, Some(&running), false),
+            None,
+            "running round is not treated as signed out without button state"
+        );
+        let other_failure = Round {
+            finished: Some(AT),
+            purchases: Some("DLsite's login page: http status: 403".into()),
+            ..Round::default()
+        };
+        assert_eq!(
+            round_sign_in_shop(None, Some(&other_failure), false),
+            None,
+            "non-sign-in failure does not claim sign-in"
+        );
+        assert_eq!(
+            sign_in_shop_from_purchases("FANZA needs signing in again through the panel")
+                .as_deref(),
+            Some("fanza"),
+            "normalizes shop name to lowercase ID"
         );
     }
 }

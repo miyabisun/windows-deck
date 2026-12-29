@@ -78,6 +78,14 @@ fn before_signing_in_the_list_says_the_works_will_show(cx: &mut TestAppContext) 
         ),
         "nothing is downloaded"
     );
+    keys(vcx, "escape");
+    right_click(vcx, "tile-dlsite");
+    assert!(
+        has(vcx, "menu-DLsite にログイン"),
+        "web library menu offers login"
+    );
+    click(vcx, "menu-ライブラリを更新");
+    assert!(has(vcx, "sign-in"), "web library round dialog offers login");
 }
 
 #[gpui::test]

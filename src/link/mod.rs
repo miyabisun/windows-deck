@@ -100,6 +100,8 @@ pub struct Link {
     pub status: LinkStatus,
     pub buttons: Vec<Button>,
     pub pending: HashSet<String>,
+    /// Shops whose login window is currently open (`dlsite`, `fanza`).
+    pub signing_in: HashSet<String>,
     pub failures: HashMap<String, String>,
     pub desktops: Vec<Desktop>,
     /// Desktop files whose desktop does not exist.
@@ -158,6 +160,7 @@ impl Link {
             status: LinkStatus::Connecting,
             buttons: Vec::new(),
             pending: HashSet::new(),
+            signing_in: HashSet::new(),
             failures: HashMap::new(),
             desktops: Vec::new(),
             unmatched: Vec::new(),
@@ -180,6 +183,10 @@ impl Link {
 
     pub fn connected(&self) -> bool {
         self.status == LinkStatus::Connected
+    }
+
+    pub fn is_signing_in(&self, shop: &str) -> bool {
+        self.signing_in.contains(shop)
     }
 
     /// Connect to `/events` and keep reconnecting, waiting longer each time, until stopped.
@@ -386,23 +393,60 @@ impl Link {
 
     /// Sign in to a shop (`fanza`, `dlsite`) in the panel's login window, then hand its cookies
     /// to windows-link, which reads the games bought from then on. Resolves to why it did not
-    /// go through, or none.
-    pub fn sign_in(&self, shop: &str, cx: &Context<Self>) -> Task<Option<String>> {
+    /// go through, or none. Refuses a second login while that shop's login window is open.
+    pub fn sign_in(&mut self, shop: &str, cx: &mut Context<Self>) -> Task<Option<String>> {
+        if !self.connected() {
+            return Task::ready(Some(sign_in_failure(None, None)));
+        }
+        if self.signing_in.contains(shop) {
+            return Task::ready(Some("ログイン画面はすでに開いています".into()));
+        }
         let login = self.login.clone();
         let http = self.http.clone();
         let (shop, base) = (shop.to_owned(), self.base.clone());
-        cx.background_spawn(async move {
-            let cookies = match login.sign_in(&shop, &base) {
-                Ok(cookies) => cookies,
-                Err(reason) => return Some(sign_in_failure(None, Some(&reason))),
-            };
-            let url = format!("{base}/{}/session", encode(&shop));
-            let answer = http.call("PUT", &url, Some(&json!({ "cookies": cookies })));
-            if answer.as_ref().is_some_and(Answer::ok) {
-                return None;
+        self.signing_in.insert(shop.clone());
+        cx.notify();
+        let work = cx.background_spawn({
+            let shop = shop.clone();
+            async move {
+                let cookies = match login.sign_in(&shop, &base) {
+                    Ok(cookies) => cookies,
+                    Err(reason) => return Some(sign_in_failure(None, Some(&reason))),
+                };
+                let url = format!("{base}/{}/session", encode(&shop));
+                let answer = http.call("PUT", &url, Some(&json!({ "cookies": cookies })));
+                if answer.as_ref().is_some_and(Answer::ok) {
+                    return None;
+                }
+                let (status, body) = failure_of(answer.as_ref());
+                Some(sign_in_failure(status, body.as_ref()))
             }
-            let (status, body) = failure_of(answer.as_ref());
-            Some(sign_in_failure(status, body.as_ref()))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |link, cx| {
+                link.signing_in.remove(&shop);
+                if result.is_none() {
+                    // Clear stale sign-in failures left on buttons waiting for this shop.
+                    let ids: Vec<String> = link
+                        .buttons
+                        .iter()
+                        .filter(|b| {
+                            matches!(
+                                &b.state,
+                                crate::model::protocol::State::Library(l)
+                                    if l.sign_in.as_deref() == Some(shop.as_str())
+                            )
+                        })
+                        .map(|b| b.id.clone())
+                        .collect();
+                    for id in ids {
+                        link.failures.remove(&id);
+                    }
+                }
+                cx.notify();
+            });
+            result
         })
     }
 

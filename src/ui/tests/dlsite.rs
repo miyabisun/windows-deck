@@ -300,6 +300,143 @@ fn before_signing_in_to_dlsite_its_button_and_list_say_so(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn updating_dlsite_while_signed_out_offers_signing_in_from_the_round_dialog(
+    cx: &mut TestAppContext,
+) {
+    let mock = mock();
+    {
+        let mut state = mock.state();
+        let last = state.buttons.len() - 1;
+        state.buttons[last]["state"]["sign_in"] = json!("dlsite");
+        state.dlsite["sign_in"] = json!("dlsite");
+        state.dlsite_round = json!({
+            "doing": null,
+            "started": 1_793_118_870,
+            "finished": 1_793_118_930,
+            "purchases": "DLsite needs signing in again through the panel",
+            "jobs": []
+        });
+    }
+    let (_deck, vcx) = open(cx, &mock);
+    right_click(vcx, "tile-dlsite");
+    assert!(
+        has(vcx, "menu-DLsite にログイン")
+            && has(vcx, "menu-ライブラリを更新")
+            && has(vcx, "menu-更新の状況"),
+        "menu offers login alongside update"
+    );
+    click(vcx, "menu-ライブラリを更新");
+    assert!(
+        mock.state().updates.is_empty(),
+        "does not send a doomed update request while sign-in is required"
+    );
+    assert!(shows(vcx, "更新の状況: DLsite"), "opens round dialog");
+    assert!(has(vcx, "sign-in"), "shows login button in round dialog");
+    assert!(
+        !has(vcx, "button-今すぐ更新"),
+        "replaces update button with login while signed out"
+    );
+    // Closing the login window reports why and keeps the login button ready to retry.
+    click(vcx, "sign-in");
+    assert!(
+        shows(vcx, "ログインせずにログイン画面が閉じられました"),
+        "shows login failure in round dialog"
+    );
+    assert!(has(vcx, "sign-in"), "can retry login");
+    // Signing in hands cookies to windows-link and switches back to updating.
+    mock.state().login =
+        Ok(json!([{ "name": "__DLsite_SID", "value": "v", "domain": "dlsite.com" }]));
+    click(vcx, "sign-in");
+    assert_eq!(mock.state().sessions.len(), 1, "cookies sent");
+    assert_eq!(mock.state().sessions[0].0, "dlsite");
+    let mut signed_in_button = dlsite_button(json!([]));
+    signed_in_button["state"]["sign_in"] = Value::Null;
+    mock.change(signed_in_button);
+    mock.state().dlsite_round = json!({
+        "doing": "purchases",
+        "started": 1_793_119_000,
+        "finished": null,
+        "purchases": null,
+        "jobs": []
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    assert!(
+        shows(vcx, "購入一覧を読んでいます"),
+        "follows the round started after sign-in"
+    );
+    assert!(!has(vcx, "sign-in"), "login button gone once signed in");
+    assert!(has(vcx, "button-今すぐ更新"), "update button restored");
+}
+
+#[gpui::test]
+fn signing_in_from_the_dlsite_tile_menu_hands_over_cookies(cx: &mut TestAppContext) {
+    let mock = mock();
+    {
+        let mut state = mock.state();
+        let last = state.buttons.len() - 1;
+        state.buttons[last]["state"]["sign_in"] = json!("dlsite");
+        state.dlsite["sign_in"] = json!("dlsite");
+    }
+    let (_deck, vcx) = open(cx, &mock);
+    right_click(vcx, "tile-dlsite");
+    click(vcx, "menu-DLsite にログイン");
+    assert!(
+        shows(vcx, "ログインせずにログイン画面が閉じられました"),
+        "failure toast on deck"
+    );
+    mock.state().login =
+        Ok(json!([{ "name": "__DLsite_SID", "value": "v", "domain": "dlsite.com" }]));
+    right_click(vcx, "tile-dlsite");
+    click(vcx, "menu-DLsite にログイン");
+    assert_eq!(mock.state().sessions.len(), 1, "cookies handed over");
+    assert_eq!(mock.state().sessions[0].0, "dlsite");
+    assert!(shows(vcx, "DLsite にログインしました"), "success toast");
+}
+
+#[gpui::test]
+fn round_dialog_switches_to_sign_in_when_a_round_discovers_session_expired(
+    cx: &mut TestAppContext,
+) {
+    let mock = mock();
+    let (_deck, vcx) = open(cx, &mock);
+    right_click(vcx, "tile-dlsite");
+    click(vcx, "menu-更新の状況");
+    assert!(has(vcx, "button-今すぐ更新"), "update button initially");
+    // Session expires during a round.
+    mock.state().dlsite_round = json!({
+        "doing": null,
+        "started": 1_793_119_000,
+        "finished": 1_793_119_010,
+        "purchases": "DLsite needs signing in again through the panel",
+        "jobs": []
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    assert!(
+        has(vcx, "sign-in"),
+        "offers login as soon as the round reports sign-in is needed"
+    );
+}
+
+#[gpui::test]
+fn library_modal_reloads_and_shows_sign_in_when_button_state_changes_while_open(
+    cx: &mut TestAppContext,
+) {
+    let mock = mock();
+    let vcx = open_list(cx, &mock);
+    assert!(!has(vcx, "sign-in"), "initially signed in");
+    mock.state().dlsite["sign_in"] = json!("dlsite");
+    let mut expired = dlsite_button(json!([]));
+    expired["state"]["sign_in"] = json!("dlsite");
+    mock.change(expired);
+    assert!(
+        has(vcx, "sign-in"),
+        "sign-in banner appears once button state requires login"
+    );
+}
+
+#[gpui::test]
 fn a_game_without_a_program_says_so_on_its_tile(cx: &mut TestAppContext) {
     let mock = mock();
     let vcx = open_list(cx, &mock);

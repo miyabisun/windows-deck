@@ -8,19 +8,20 @@
 
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use tao::{
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 use wry::{PageLoadEvent, WebContext, WebViewBuilder, cookie::Cookie};
 
@@ -111,14 +112,15 @@ pub fn session_cookie(cookie: &Cookie<'_>, site: &str) -> Option<SessionCookie> 
     })
 }
 
-/// Where `WebView2` keeps its files: the folder the Tauri panel used, so none is added.
+/// Where `WebView2` keeps its files: the folder the Tauri panel used (`WebView2` itself
+/// creates `EBWebView` inside it), so none is added.
 fn data_directory() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(
-        PathBuf::from(base)
-            .join("io.github.miyabisun.windows-deck")
-            .join("EBWebView"),
-    )
+    Some(data_directory_under(Path::new(&base)))
+}
+
+fn data_directory_under(base: &Path) -> PathBuf {
+    base.join("io.github.miyabisun.windows-deck")
 }
 
 enum Signal {
@@ -140,7 +142,10 @@ pub fn run(shop: &str, link: &str) -> i32 {
         .build(&event_loop)
     {
         Ok(window) => window,
-        Err(err) => return answer(&json!({ "error": "window", "message": err.to_string() })),
+        Err(err) => {
+            warn!(shop = shop.label, %err, "cannot create the login window");
+            return answer(&json!({ "error": "window", "message": err.to_string() }));
+        }
     };
     if let Some(monitor) = window.primary_monitor() {
         let size = window.outer_size();
@@ -170,15 +175,23 @@ pub fn run(shop: &str, link: &str) -> i32 {
         .build(&window)
     {
         Ok(webview) => webview,
-        Err(err) => return answer(&json!({ "error": "window", "message": err.to_string() })),
+        Err(err) => {
+            warn!(shop = shop.label, %err, "cannot create the login webview");
+            return answer(&json!({ "error": "window", "message": err.to_string() }));
+        }
     };
-    pin(&window, link);
+    let link = link.to_owned();
     let site = shop.site;
     let code = Arc::new(Mutex::new(0));
     let exit = code.clone();
+    let mut finished = false;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        let finish = |value: &Value, flow: &mut ControlFlow| {
+        let mut finish = |value: &Value, flow: &mut ControlFlow| {
+            if finished {
+                return;
+            }
+            finished = true;
             let code = answer(value);
             *exit
                 .lock()
@@ -186,6 +199,7 @@ pub fn run(shop: &str, link: &str) -> i32 {
             *flow = ControlFlow::ExitWithCode(code);
         };
         match event {
+            Event::NewEvents(StartCause::Init) => pin(&window, &link),
             Event::UserEvent(Signal::SignedIn) => match webview.cookies() {
                 Ok(cookies) => {
                     let cookies: Vec<SessionCookie> = cookies
@@ -195,10 +209,13 @@ pub fn run(shop: &str, link: &str) -> i32 {
                     info!(site, cookies = cookies.len(), "signed in to a shop");
                     finish(&json!({ "cookies": cookies }), flow);
                 }
-                Err(err) => finish(
-                    &json!({ "error": "window", "message": err.to_string() }),
-                    flow,
-                ),
+                Err(err) => {
+                    warn!(site, %err, "cannot read cookies from the login webview");
+                    finish(
+                        &json!({ "error": "window", "message": err.to_string() }),
+                        flow,
+                    );
+                }
             },
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -220,16 +237,41 @@ fn pin(window: &tao::window::Window, link: &str) {
         _ => None,
     });
     if let Some(hwnd) = handle {
-        if ureq::post(&format!("{link}/windows/{hwnd}/pin"))
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .into();
+        if let Err(err) = agent
+            .post(&format!("{link}/windows/{hwnd}/pin"))
             .send_empty()
-            .is_err()
         {
-            tracing::warn!("cannot show the login window on every desktop");
+            warn!(%err, "cannot show the login window on every desktop");
         }
     } else {
-        tracing::warn!("the login window has no handle");
+        warn!("the login window has no handle");
     }
     window.set_focus();
+}
+
+/// Parses the JSON line written by `windows-deck --login` on stdout.
+fn parse_login_output(text: &str, status: &str) -> Result<Value, ErrorBody> {
+    let window = |message: String| ErrorBody {
+        error: Some("window".into()),
+        message: Some(message),
+    };
+    let answer: Value = text
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .ok_or_else(|| {
+            window(format!(
+                "the login window ended without an answer ({status})"
+            ))
+        })?;
+    match answer.get("cookies") {
+        Some(cookies) => Ok(cookies.clone()),
+        None => Err(serde_json::from_value(answer).unwrap_or_else(|_| ErrorBody::named("window"))),
+    }
 }
 
 fn answer(value: &Value) -> i32 {
@@ -254,24 +296,23 @@ impl SignIn for LoginProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
-            .map_err(|err| window(err.to_string()))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let answer: Value = text
-            .lines()
-            .rev()
-            .find_map(|line| serde_json::from_str(line).ok())
-            .ok_or_else(|| {
-                window(format!(
-                    "the login window ended without an answer ({})",
-                    output.status
-                ))
+            .map_err(|err| {
+                warn!(shop, %err, "cannot start the login window process");
+                window(err.to_string())
             })?;
-        match answer.get("cookies") {
-            Some(cookies) => Ok(cookies.clone()),
-            None => {
-                Err(serde_json::from_value(answer).unwrap_or_else(|_| ErrorBody::named("window")))
-            }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let parsed = parse_login_output(&text, &output.status.to_string());
+        if let Err(err) = &parsed
+            && !err.is("closed")
+        {
+            warn!(
+                shop,
+                error = err.error.as_deref().unwrap_or("window"),
+                message = err.message(),
+                "login window did not finish with cookies"
+            );
         }
+        parsed
     }
 }
 
@@ -279,7 +320,7 @@ impl SignIn for LoginProcess {
 mod tests {
     use wry::cookie::Cookie;
 
-    use super::{SessionCookie, session_cookie, shop};
+    use super::{SessionCookie, data_directory_under, parse_login_output, session_cookie, shop};
 
     #[test]
     fn fanzas_library_page_means_signed_in() {
@@ -348,5 +389,32 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn reuses_the_panel_webview2_user_data_folder_without_nesting_ebwebview() {
+        let dir = data_directory_under(std::path::Path::new(r"C:\Users\me\AppData\Local"));
+        assert_eq!(
+            dir,
+            std::path::PathBuf::from(r"C:\Users\me\AppData\Local\io.github.miyabisun.windows-deck"),
+            "WebView2 itself creates the EBWebView subfolder inside userDataFolder"
+        );
+    }
+
+    #[test]
+    fn parses_the_login_process_answer_from_stdout() {
+        let cookies = parse_login_output(
+            "some noise\n{\"cookies\":[{\"name\":\"__DLsite_SID\",\"value\":\"v\"}]}\n",
+            "exit code: 0",
+        )
+        .unwrap();
+        assert_eq!(cookies.as_array().map(Vec::len), Some(1));
+
+        let closed = parse_login_output("{\"error\":\"closed\"}\n", "exit code: 0").unwrap_err();
+        assert!(closed.is("closed"), "closed error");
+
+        let empty = parse_login_output("", "exit code: 1").unwrap_err();
+        assert!(empty.is("window"), "missing JSON becomes window error");
+        assert!(empty.message().contains("exit code: 1"));
     }
 }

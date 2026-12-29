@@ -25,7 +25,7 @@ use crate::{
     link::{Link, LinkStatus, PinAgain, RestStep, Started, item_key},
     model::{
         display::{Glyph, color_menu, describe_state, state_icon},
-        library::{encode, picture_url, pins_of},
+        library::{encode, picture_url, pins_of, shop_name},
         protocol::{Desktop, Monitor, State},
         tabs::buttons_for,
     },
@@ -238,17 +238,23 @@ impl Deck {
         cx.notify();
     }
 
-    /// A shop's update shows how its round goes; Steam's says what it started.
+    /// A shop's update shows how its round goes; Steam's says what it started. When a shop
+    /// with rounds still needs a sign-in, open the round dialog directly so the user can sign
+    /// in there without firing a doomed update request.
     fn update_library(
         &mut self,
         button: &str,
         label: &str,
         rounds: bool,
+        sign_in: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if rounds {
             self.follow_round(button.to_owned(), label.to_owned(), window, cx);
+            if sign_in {
+                return;
+            }
         }
         let started = self.link.update(cx, |l, cx| l.update_library(button, cx));
         cx.spawn(async move |this, cx| {
@@ -258,6 +264,19 @@ impl Deck {
             {
                 let _ = this.update(cx, |this, cx| this.tell(started, cx));
             }
+        })
+        .detach();
+    }
+
+    fn sign_in_shop(&mut self, shop: &str, cx: &mut Context<Self>) {
+        let label = shop_name(shop).to_owned();
+        let done = self.link.update(cx, |l, cx| l.sign_in(shop, cx));
+        cx.spawn(async move |this, cx| {
+            let failed = done.await;
+            let _ = this.update(cx, |this, cx| match failed {
+                Some(failed) => this.tell(failed, cx),
+                None => this.tell(format!("{label} にログインしました"), cx),
+            });
         })
         .detach();
     }
@@ -637,26 +656,56 @@ impl Deck {
             };
             let on_long: Option<OnLong> = match &button.state {
                 State::Library(library) => {
-                    let (entity, id, label, rounds) = (
+                    let (entity, id, label, rounds, sign_in) = (
                         entity.clone(),
                         button.id.clone(),
                         button.label.clone(),
                         library.rounds,
+                        library.sign_in.clone(),
                     );
+                    let signing_in = sign_in
+                        .as_deref()
+                        .is_some_and(|shop| link.is_signing_in(shop));
                     Some(Rc::new(
                         move |at: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                            let (id, label) = (id.clone(), label.clone());
+                            let (id, label, sign_in) = (id.clone(), label.clone(), sign_in.clone());
                             let _ = entity.update(cx, |this, cx| {
                                 let target = cx.entity().downgrade();
-                                let mut items = vec![{
+                                let mut items = Vec::new();
+                                if let Some(shop) = sign_in.clone() {
+                                    let target = target.clone();
+                                    items.push(
+                                        MenuItem::new(
+                                            format!("{} にログイン", shop_name(&shop)),
+                                            move |_, cx| {
+                                                let _ = target.update(cx, |this, cx| {
+                                                    this.sign_in_shop(&shop, cx);
+                                                });
+                                            },
+                                        )
+                                        .disabled(signing_in),
+                                    );
+                                }
+                                {
                                     let (target, id, label) =
                                         (target.clone(), id.clone(), label.clone());
-                                    MenuItem::new("ライブラリを更新", move |window, cx| {
-                                        let _ = target.update(cx, |this, cx| {
-                                            this.update_library(&id, &label, rounds, window, cx);
-                                        });
-                                    })
-                                }];
+                                    let needs_sign_in = sign_in.is_some();
+                                    items.push(MenuItem::new(
+                                        "ライブラリを更新",
+                                        move |window, cx| {
+                                            let _ = target.update(cx, |this, cx| {
+                                                this.update_library(
+                                                    &id,
+                                                    &label,
+                                                    rounds,
+                                                    needs_sign_in,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ));
+                                }
                                 if rounds {
                                     let (id, label) = (id.clone(), label.clone());
                                     items.push(MenuItem::new(
@@ -724,7 +773,14 @@ impl Deck {
                             state_icon(&button.state)
                         },
                     },
-                    pending: link.pending.contains(&id),
+                    pending: link.pending.contains(&id)
+                        || matches!(
+                            &button.state,
+                            State::Library(l)
+                                if l.sign_in
+                                    .as_deref()
+                                    .is_some_and(|shop| link.is_signing_in(shop))
+                        ),
                     failure: link.failures.get(&id).cloned(),
                     disabled,
                     inert,

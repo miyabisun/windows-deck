@@ -53,6 +53,8 @@ pub struct LibraryModal {
     library: Option<Library>,
     failure: Option<String>,
     signing_in: bool,
+    /// Last `sign_in` reported on this button's state, to reload when it changes over `/events`.
+    state_sign_in: Option<String>,
     search: Entity<TextInput>,
     active: Vec<String>,
     notice: Notice,
@@ -120,7 +122,23 @@ impl LibraryModal {
             this.laid_out = (Vec::new(), 0);
             cx.notify();
         });
-        let observed = cx.observe(&link, |_, _, cx| cx.notify());
+        let initial_sign_in = link
+            .read(cx)
+            .buttons
+            .iter()
+            .find(|b| b.id == button)
+            .and_then(|b| match &b.state {
+                State::Library(l) => l.sign_in.clone(),
+                _ => None,
+            });
+        let observed = cx.observe(&link, |this, _, cx| {
+            let current = this.state(cx).and_then(|s| s.sign_in);
+            if current != this.state_sign_in {
+                this.state_sign_in = current;
+                this.load(cx);
+            }
+            cx.notify();
+        });
         let mut modal = Self {
             link,
             button,
@@ -128,6 +146,7 @@ impl LibraryModal {
             library: None,
             failure: None,
             signing_in: false,
+            state_sign_in: initial_sign_in,
             search,
             active: vec![UNLABELED.into()],
             notice: Notice::default(),
@@ -287,10 +306,20 @@ impl LibraryModal {
         open(self, chooser, window, cx);
     }
 
+    fn sign_in_shop(&self, cx: &App) -> Option<String> {
+        match &self.library {
+            Some(library) => library.sign_in.clone(),
+            None => self.state(cx).and_then(|s| s.sign_in),
+        }
+    }
+
     fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let Some(shop) = self.library.as_ref().and_then(|l| l.sign_in.clone()) else {
+        let Some(shop) = self.sign_in_shop(cx) else {
             return;
         };
+        if self.signing_in {
+            return;
+        }
         self.signing_in = true;
         cx.notify();
         let done = self.link.update(cx, |l, cx| l.sign_in(&shop, cx));
@@ -881,7 +910,9 @@ impl Render for LibraryModal {
                 .children(chips)
         });
 
-        let sign_in = self.library.as_ref().and_then(|l| l.sign_in.clone()).map(|shop| {
+        let sign_in_shop = self.sign_in_shop(cx);
+        let sign_in = sign_in_shop.clone().map(|shop| {
+            let signing_in = self.signing_in || link.is_signing_in(&shop);
             div()
                 .id("sign-in")
                 .role(Role::Alert)
@@ -902,12 +933,12 @@ impl Render for LibraryModal {
                     } else {
                         "買ったゲームの一覧とダウンロードが始まります"
                     }
-                )).flex_1())
+                )).flex_1().min_w_0())
                 .child({
-                    let busy = self.signing_in || disabled;
+                    let busy = signing_in || disabled;
                     super::widgets::outlined_button("sign-in-button", "ログイン", theme.danger, &theme)
                         .debug_selector(|| "sign-in".into())
-                        .when(self.signing_in, |b| b.child(spinner(theme.accent)))
+                        .when(signing_in, |b| b.child(spinner(theme.accent)))
                         .when(busy, |b| b.opacity(0.5))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !busy {

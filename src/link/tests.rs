@@ -708,6 +708,40 @@ async fn hands_a_shops_login_cookies_to_windows_link(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn sign_in_ignores_duplicates_and_clears_button_failures_on_success(cx: &mut TestAppContext) {
+    let dlsite = json!({
+        "id": "dlsite",
+        "type": "dlsite.library",
+        "label": "DLsite",
+        "state": { "kind": "library", "pins": [], "sign_in": "dlsite", "rounds": true }
+    });
+    let t = Fake::connected(cx, &json!([dlsite]), &json!([]));
+    t.link.update(cx, |l, _| {
+        l.failures
+            .insert("dlsite".into(), "ログインが必要です".into());
+    });
+    let cookies = json!([{ "name": "__DLsite_SID", "value": "v", "domain": "dlsite.com" }]);
+    *t.login.0.lock().unwrap() = Ok(cookies);
+    t.http.answer(200, json!({ "kept": 1 }));
+    let first = t.link.update(cx, |l, cx| l.sign_in("dlsite", cx));
+    assert!(t.read(cx, |l| l.is_signing_in("dlsite")), "signing in");
+    // A second sign-in for the same shop while the first runs is refused without reporting success.
+    let second = t.link.update(cx, |l, cx| l.sign_in("dlsite", cx));
+    assert_eq!(
+        second.await.as_deref(),
+        Some("ログイン画面はすでに開いています")
+    );
+    assert_eq!(first.await, None);
+    assert_eq!(t.http.requests().len(), 1, "only one PUT /dlsite/session");
+    assert!(!t.read(cx, |l| l.is_signing_in("dlsite")), "done");
+    assert_eq!(
+        t.read(cx, |l| l.failures.get("dlsite").cloned()),
+        None,
+        "stale sign-in failure on the button is cleared"
+    );
+}
+
+#[gpui::test]
 async fn reads_a_library(cx: &mut TestAppContext) {
     let t = Fake::connected(cx, &json!([library_button(&json!([]))]), &json!([]));
     t.http.answer(
